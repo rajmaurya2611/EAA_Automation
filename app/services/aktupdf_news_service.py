@@ -1,106 +1,188 @@
+"""Discover -> atomic claim -> local download; cleanup only on next run."""
+from __future__ import annotations
+
 import json
+import os
+import threading
 from pathlib import Path
 
+from app.services import firebase_registry as registry
 from app.utils.aktupdf_news_utils import (
-    download_file,
-    extract_pdf_links_from_circular_page,
-    fetch_html,
-    sanitize_filename,
-    url_to_hash,
+    download_file, extract_pdf_links_from_circular_page,
+    fetch_html, validate_pdf,
 )
 
-# IMPORTANT:
-# public page is only wrapper; scrape the internal circular listing source
 AKTU_SOURCE_URL = "https://erp.aktu.ac.in/WebPages/Public/Circular/CircularForWebsite.aspx"
+PDF_DIR = Path("downloads/aktunews_pdfs")
+LOCAL_MANIFEST = PDF_DIR / "_local_claims.json"
+LEGACY_METADATA = PDF_DIR / "downloaded_files.json"
+_MANIFEST_LOCK = threading.RLock()
+_DOWNLOAD_RUN_LOCK = threading.Lock()
 
-DOWNLOAD_DIR = Path("downloads/aktunews_pdfs")
-METADATA_FILE = DOWNLOAD_DIR / "downloaded_files.json"
-MAX_PDFS = 10
 
-
-def load_downloaded_metadata() -> dict:
-    if not METADATA_FILE.exists():
+def _load_json(path: Path) -> dict:
+    if not path.exists():
         return {}
     try:
-        with open(METADATA_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
+        val = json.loads(path.read_text(encoding="utf-8"))
+        return val if isinstance(val, dict) else {}
+    except (ValueError, OSError):
+        raise RuntimeError(f"Cannot parse local registry: {path}; do not reset it silently")
 
 
-def save_downloaded_metadata(metadata: dict) -> None:
-    with open(METADATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(metadata, f, indent=2, ensure_ascii=False)
+def _save_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
 
 
-def is_duplicate(pdf_url: str, metadata: dict) -> bool:
-    return url_to_hash(pdf_url) in metadata
+def load_local_manifest() -> dict:
+    manifest = _load_json(LOCAL_MANIFEST)
+    # Compatibility with old already-downloaded files. Do not register legacy
+    # files as completed just because they occur in downloaded_files.json.
+    for record in _load_json(LEGACY_METADATA).values():
+        if not isinstance(record, dict):
+            continue
+        name, url = record.get("saved_as"), record.get("url")
+        if name and url and (PDF_DIR / name).is_file() and name not in manifest:
+            manifest[name] = {"url": url, "document_id": registry.document_id(url),
+                              "claim_token": None, "legacy": True}
+    return manifest
 
 
-def build_file_name(index: int, title: str) -> str:
-    safe_title = sanitize_filename(title)
-    return f"{index:02d}_{safe_title}.pdf"
+def local_manifest_save(manifest: dict) -> None:
+    _save_json(LOCAL_MANIFEST, manifest)
 
 
-def download_top_aktu_pdfs():
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+def remove_from_manifest(filename: str) -> None:
+    """Drop a claim once its local PDF has been deleted (e.g. post-extraction cleanup)."""
+    with _MANIFEST_LOCK:
+        manifest = load_local_manifest()
+        if filename in manifest:
+            manifest.pop(filename, None)
+            local_manifest_save(manifest)
 
-    metadata = load_downloaded_metadata()
+
+def _save_claim(filename: str, record: dict) -> None:
+    # Prevent two API requests on one backend from overwriting each other.
+    with _MANIFEST_LOCK:
+        manifest = load_local_manifest()
+        manifest[filename] = record
+        local_manifest_save(manifest)
+
+
+def cleanup_completed_local_pdfs() -> list[str]:
+    """Called at START of /download-pdfs; deletes only remote-acknowledged PDFs."""
+    manifest = load_local_manifest()
+    deleted = []
+    changed = False
+    for filename, item in list(manifest.items()):
+        if Path(filename).name != filename or not filename.lower().endswith(".pdf"):
+            continue
+        pdf_path = PDF_DIR / filename
+        if not pdf_path.is_file():
+            manifest.pop(filename, None)
+            changed = True
+            continue
+        record = registry.get_document(item["document_id"])
+        if not registry.is_completed(record):
+            continue
+        # Remote OCR text exists: local copy is redundant.
+        pdf_path.unlink()
+        deleted.append(filename)
+        manifest.pop(filename, None)
+        changed = True
+    if changed:
+        local_manifest_save(manifest)
+    return deleted
+
+
+def _reuse_legacy_pdf(url: str, target: Path) -> bool:
+    """Move a previously downloaded title-based PDF to its stable URL basename.
+
+    This avoids downloading the same PDF again during migration. Its old OCR
+    JSON is deliberately NOT trusted, since the old extractor kept one page.
+    """
+    if target.exists():
+        return False
+    for item in _load_json(LEGACY_METADATA).values():
+        if not isinstance(item, dict) or not item.get("url"):
+            continue
+        if registry.document_url(item["url"]) != registry.document_url(url):
+            continue
+        old_name = item.get("saved_as")
+        if not isinstance(old_name, str) or Path(old_name).name != old_name:
+            continue
+        old_path = PDF_DIR / old_name
+        if old_path.is_file() and validate_pdf(old_path):
+            os.replace(old_path, target)
+            return True
+    return False
+
+
+def _download_top_aktu_pdfs() -> dict:
+    PDF_DIR.mkdir(parents=True, exist_ok=True)
+    # If Firebase is unavailable, fail closed: do NOT delete or download.
+    removed = cleanup_completed_local_pdfs()
     html = fetch_html(AKTU_SOURCE_URL)
-    pdf_links = extract_pdf_links_from_circular_page(html, AKTU_SOURCE_URL)
+    links = extract_pdf_links_from_circular_page(html, AKTU_SOURCE_URL)
+    quota = max(1, int(os.getenv("AKTU_DOWNLOAD_BATCH", "10")))
+    downloaded, skipped, failed = [], [], []
 
-    if not pdf_links:
-        return {
-            "message": "No PDF links found from AKTU source page.",
-            "downloaded_files": [],
-            "skipped_files": [],
-            "source_url": AKTU_SOURCE_URL,
-        }
-
-    top_pdfs = pdf_links[:MAX_PDFS]
-
-    downloaded_files = []
-    skipped_files = []
-
-    for index, pdf in enumerate(top_pdfs, start=1):
-        pdf_url = pdf["url"]
-        pdf_title = pdf["title"]
-
-        if is_duplicate(pdf_url, metadata):
-            skipped_files.append({
-                "title": pdf_title,
-                "url": pdf_url,
-                "reason": "Already downloaded",
-            })
+    # Batch counts NEW eligible PDFs, not first ten rows that might all be duplicates.
+    for pdf in links:
+        if len(downloaded) >= quota:
+            break
+        doc_id, token, reason = registry.claim_document(pdf)
+        if not token:
+            skipped.append({"title": pdf["title"], "url": pdf["url"],
+                            "reason": reason})
             continue
 
-        file_name = build_file_name(index, pdf_title)
-        file_path = DOWNLOAD_DIR / file_name
-
-        download_file(pdf_url, file_path)
-
-        pdf_hash = url_to_hash(pdf_url)
-        metadata[pdf_hash] = {
-            "title": pdf_title,
-            "url": pdf_url,
-            "saved_as": file_name,
-            "local_path": str(file_path),
-        }
-
-        downloaded_files.append({
-            "title": pdf_title,
-            "url": pdf_url,
-            "saved_as": file_name,
-            "local_path": str(file_path),
-        })
-
-    save_downloaded_metadata(metadata)
+        filename = pdf["filename"]
+        pdf_path = PDF_DIR / filename
+        try:
+            old_entry = load_local_manifest().get(filename)
+            if (pdf_path.is_file() and old_entry
+                    and registry.document_url(old_entry["url"]) != registry.document_url(pdf["url"])):
+                raise ValueError("Original PDF filename is shared by two different URLs; "
+                                 "refusing to overwrite local file")
+            migrated = False
+            if not pdf_path.exists():
+                migrated = _reuse_legacy_pdf(pdf["url"], pdf_path)
+            # Reuse only known same-URL PDFs or PDFs just migrated from the
+            # previous long-title filename scheme.
+            known_match = bool(old_entry and
+                registry.document_url(old_entry["url"]) == registry.document_url(pdf["url"]))
+            if pdf_path.exists() and validate_pdf(pdf_path) and (known_match or migrated):
+                size = pdf_path.stat().st_size
+            else:
+                size = download_file(pdf["url"], pdf_path)
+            registry.mark_downloaded(doc_id, token, size)
+            _save_claim(filename, {"url": pdf["url"], "document_id": doc_id,
+                                   "claim_token": token, "legacy": False})
+            downloaded.append({"title": pdf["title"], "url": pdf["url"],
+                               "saved_as": filename, "local_path": str(pdf_path),
+                               "document_id": doc_id})
+        except Exception as exc:
+            registry.fail_document(doc_id, token, str(exc))
+            failed.append({"title": pdf["title"], "url": pdf["url"],
+                           "error": str(exc)})
 
     return {
-        "message": f"Downloaded {len(downloaded_files)} new PDFs. Skipped {len(skipped_files)} duplicates.",
+        "message": f"Downloaded/recovered {len(downloaded)} PDFs; skipped {len(skipped)}; failed {len(failed)}.",
         "source_url": AKTU_SOURCE_URL,
-        "total_found_on_source_page": len(pdf_links),
-        "processed_top_n": len(top_pdfs),
-        "downloaded_files": downloaded_files,
-        "skipped_files": skipped_files,
+        "total_found_on_source_page": len(links),
+        "max_new_per_run": quota,
+        "downloaded_files": downloaded,
+        "skipped_files": skipped,
+        "failed_files": failed,
+        "cleaned_local_pdfs": removed,
     }
+
+
+def download_top_aktu_pdfs() -> dict:
+    # Prevent two overlapping download runs in this Python process.
+    with _DOWNLOAD_RUN_LOCK:
+        return _download_top_aktu_pdfs()

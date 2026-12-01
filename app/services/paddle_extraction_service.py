@@ -1,386 +1,414 @@
+"""Extract AKTU PDF text with PaddleOCR, retaining existing Firebase behaviour.
+
+Workflow:
+1. Validate the local PDF and the active Firebase claim.
+2. Lazily initialise one PPStructureV3 pipeline per Python process.
+3. Extract *every* PDF page, including OCR lines and structured tables.
+4. Write a consolidated JSON locally, then acknowledge the text in Firebase.
+5. Delete the local PDF/JSON immediately, since Firebase now holds the text.
+6. Summarize the doc with Gemini inline (AKTU_AUTO_SUMMARIZE), so a doc that
+   finishes extraction already has its derived/ai_summary ready.
+
+No changes to the four existing FastAPI route paths are required.
+"""
+from __future__ import annotations
+
 import json
+import logging
+import os
 import re
 import shutil
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from bs4 import BeautifulSoup
+from dotenv import load_dotenv
 from paddleocr import PPStructureV3
 
-PDF_DIR = Path("downloads/aktunews_pdfs")
+from app.services import aktu_notice_service as notice
+from app.services import firebase_registry as registry
+from app.services.aktupdf_news_service import (
+    PDF_DIR, load_local_manifest, remove_from_manifest,
+)
+
+load_dotenv()
+
+LOGGER = logging.getLogger("uvicorn.error")
 JSON_DIR = Path("downloads/aktu_json")
 INDEX_FILE = JSON_DIR / "paddle_extraction_index.json"
-TEMP_OUTPUT_DIR = Path("downloads/_paddle_temp")
+RAW_DIR = JSON_DIR / "raw_pages"
 
-_PIPELINE = None
+_PIPELINE: PPStructureV3 | None = None
+_PIPELINE_LOCK = threading.RLock()
+_INDEX_LOCK = threading.RLock()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _ensure_dirs() -> None:
     PDF_DIR.mkdir(parents=True, exist_ok=True)
     JSON_DIR.mkdir(parents=True, exist_ok=True)
-    TEMP_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def _mtime_iso(path: Path) -> str:
-    return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def _load_index() -> dict[str, Any]:
     if not INDEX_FILE.exists():
         return {}
-    try:
-        return json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
+    content = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+    if not isinstance(content, dict):
+        raise ValueError("Paddle extraction index must be a JSON object")
+    return content
 
 
-def _save_index(index_data: dict[str, Any]) -> None:
-    INDEX_FILE.write_text(
-        json.dumps(index_data, indent=2, ensure_ascii=False),
+def _write_json_atomically(path: Path, payload: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False),
         encoding="utf-8",
     )
+    os.replace(tmp, path)
 
 
-def _output_json_path(pdf_path: Path) -> Path:
-    return JSON_DIR / f"{pdf_path.stem}.json"
+def _record_index(filename: str, **fields: Any) -> None:
+    with _INDEX_LOCK:
+        index = _load_index()
+        current = index.get(filename, {})
+        if not isinstance(current, dict):
+            current = {}
+        current.update({"source_file": filename, "updated_at": _now(), **fields})
+        index[filename] = current
+        _write_json_atomically(INDEX_FILE, index)
 
 
-def _should_skip(pdf_path: Path, index_data: dict[str, Any]) -> bool:
-    rec = index_data.get(pdf_path.name)
-    out_json = _output_json_path(pdf_path)
-
-    if not rec:
-        return False
-
-    return (
-        rec.get("source_mtime") == _mtime_iso(pdf_path)
-        and out_json.exists()
-        and rec.get("status") == "success"
-    )
-
-
-def _update_index(
-    index_data: dict[str, Any],
-    pdf_path: Path,
-    status: str,
-    error: str | None = None,
-    extracted_text_chars: int = 0,
-) -> None:
-    index_data[pdf_path.name] = {
-        "source_file": pdf_path.name,
-        "source_path": str(pdf_path),
-        "source_mtime": _mtime_iso(pdf_path),
-        "json_path": str(_output_json_path(pdf_path)),
-        "status": status,
-        "error": error,
-        "extracted_text_chars": extracted_text_chars,
-        "updated_at": _utc_now(),
-    }
-
-
-def _clear_temp_output() -> None:
-    if TEMP_OUTPUT_DIR.exists():
-        shutil.rmtree(TEMP_OUTPUT_DIR, ignore_errors=True)
-    TEMP_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-
-def _find_generated_json() -> Path | None:
-    files = sorted(
-        TEMP_OUTPUT_DIR.rglob("*.json"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    return files[0] if files else None
-
-
-def _build_pipeline() -> PPStructureV3:
-    return PPStructureV3(
-        lang="hi",
-        ocr_version="PP-OCRv3",
-        use_doc_orientation_classify=False,
-        use_doc_unwarping=False,
-        use_textline_orientation=False,
-    )
+def _env_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in {"true", "1", "yes", "on"}
 
 
 def _get_pipeline() -> PPStructureV3:
+    """Initialise lazily, once, with nonessential heavy models disabled."""
     global _PIPELINE
-    if _PIPELINE is None:
-        _PIPELINE = _build_pipeline()
-    return _PIPELINE
-
-
-def _clean_line(text: str) -> str:
-    text = (text or "").replace("\u200c", " ").replace("\u200d", " ")
-    text = text.replace("\xa0", " ")
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
-
-
-def _is_useful_block_label(label: str) -> bool:
-    ignore = {
-        "header",
-        "footer",
-        "aside_text",
-        "header_image",
-        "footer_image",
-        "image",
-        "table",
-        "chart",
-        "formula",
-        "seal",
-    }
-    return (label or "").strip().lower() not in ignore
-
-
-def _sorted_parsing_blocks(data: dict[str, Any]) -> list[dict[str, Any]]:
-    blocks = data.get("parsing_res_list", []) or []
-
-    def sort_key(block: dict[str, Any]):
-        order = block.get("block_order")
-        if order is None:
-            order = 10**9
-        bbox = block.get("block_bbox") or [0, 0, 0, 0]
-        y = bbox[1] if len(bbox) > 1 else 0
-        x = bbox[0] if len(bbox) > 0 else 0
-        return (order, y, x)
-
-    return sorted(blocks, key=sort_key)
-
-
-def _build_summary_ready_blocks(data: dict[str, Any]) -> list[dict[str, Any]]:
-    blocks = _sorted_parsing_blocks(data)
-    cleaned_blocks: list[dict[str, Any]] = []
-
-    for block in blocks:
-        label = (block.get("block_label") or "").strip().lower()
-        content = _clean_line(block.get("block_content", ""))
-
-        if not content:
-            continue
-
-        if not _is_useful_block_label(label):
-            continue
-
-        cleaned_blocks.append(
-            {
-                "label": label,
-                "text": content,
-                "order": block.get("block_order"),
-                "bbox": block.get("block_bbox"),
+    with _PIPELINE_LOCK:
+        if _PIPELINE is None:
+            started = time.perf_counter()
+            LOGGER.info("[AKTU OCR] Initialising PPStructureV3...")
+            options = {
+                "lang": os.getenv("AKTU_OCR_LANGUAGE", "hi"),
+                "ocr_version": "PP-OCRv3",
+                "use_doc_orientation_classify": False,
+                "use_doc_unwarping": False,
+                "use_textline_orientation": False,
+                "use_seal_recognition": _env_bool("AKTU_OCR_SEAL_RECOGNITION", False),
+                "use_formula_recognition": _env_bool("AKTU_OCR_FORMULA_RECOGNITION", False),
+                "use_chart_recognition": _env_bool("AKTU_OCR_CHART_RECOGNITION", False),
+                # Preserve exam timetables in AKTU circulars.
+                "use_table_recognition": _env_bool("AKTU_OCR_TABLE_RECOGNITION", True),
+                "device": os.getenv("AKTU_OCR_DEVICE", "cpu"),
+                "cpu_threads": max(1, int(os.getenv("AKTU_OCR_CPU_THREADS", "2"))),
+                # On Windows, the Paddle CPU predictor can fail inside
+                # oneDNN/MKLDNN with an unhelpful RuntimeError during text
+                # detection. Disable the accelerated kernels by default.
+                # Explicitly pass to PPStructureV3 (not only an env flag).
+                "enable_mkldnn": _env_bool("AKTU_OCR_ENABLE_MKLDNN", False),
+                "enable_hpi": False,
             }
-        )
-
-    return cleaned_blocks
-
-
-def _build_text_from_blocks(blocks: list[dict[str, Any]]) -> str:
-    parts: list[str] = []
-
-    for block in blocks:
-        label = block["label"]
-        text = block["text"]
-
-        if label == "doc_title":
-            parts.append(f"शीर्षक: {text}")
-        else:
-            parts.append(text)
-
-    text = "\n".join(parts)
-    text = re.sub(r"\n{3,}", "\n\n", text).strip()
-    return text
+            try:
+                _PIPELINE = PPStructureV3(**options)
+            except Exception:
+                LOGGER.exception("[AKTU OCR] Paddle model initialisation FAILED")
+                raise
+            LOGGER.info(
+                "[AKTU OCR] Paddle ready in %.1fs (device=%s, threads=%d, MKLDNN=%s)",
+                time.perf_counter() - started,
+                options["device"],
+                options["cpu_threads"],
+                options["enable_mkldnn"],
+            )
+        return _PIPELINE
 
 
-def _build_text_from_ocr_lines(data: dict[str, Any]) -> str:
-    ocr = data.get("overall_ocr_res", {}) or {}
-    rec_texts = ocr.get("rec_texts", []) or []
-    cleaned = [_clean_line(x) for x in rec_texts if _clean_line(x)]
-    return "\n".join(cleaned).strip()
+def _clean_text(value: Any) -> str:
+    result = str(value or "").replace("\u200c", " ").replace("\u200d", " ")
+    result = result.replace("\xa0", " ")
+    return re.sub(r"[ \t]+", " ", result).strip()
 
 
-def _detect_primary_title(blocks: list[dict[str, Any]]) -> str | None:
-    for block in blocks:
-        if block["label"] == "doc_title" and block["text"]:
-            return block["text"]
-    return None
+def _table_html_to_text(html: str) -> str:
+    """Make recognised HTML tables readable to Gemini and future consumers."""
+    soup = BeautifulSoup(html, "html.parser")
+    rows: list[str] = []
+    for tr in soup.find_all("tr"):
+        cells = tr.find_all(["th", "td"], recursive=False)
+        values = [
+            _clean_text(td.get_text(" ", strip=True)).replace("|", "/")
+            for td in cells
+        ]
+        if values:
+            rows.append(" | ".join(values))
+    return "\n".join(rows) if rows else _clean_text(soup.get_text(" ", strip=True))
 
 
-def _extract_primary_date(data: dict[str, Any]) -> str | None:
-    text_blob = _build_text_from_ocr_lines(data)
-    patterns = [
-        r"\d{1,2}[./-]\d{1,2}[./-]\d{2,4}",
-        r"\d{1,2}\s*,?\s*[अ-हA-Za-z]+\s*,?\s*\d{4}",
-        r"\d{4}",
-    ]
-    for pattern in patterns:
-        m = re.search(pattern, text_blob)
-        if m:
-            return m.group(0)
-    return None
+def _normalise_page(raw: dict, page_number: int) -> dict:
+    data = raw.get("res", raw)
+    if not isinstance(data, dict):
+        raise ValueError("Unexpected PPStructureV3 JSON page shape")
+    ocr = data.get("overall_ocr_res") or {}
+    lines = [_clean_text(x) for x in (ocr.get("rec_texts") or [])]
+    lines = [line for line in lines if line]
 
+    tables: list[str] = []
+    for table in (data.get("table_res_list") or []):
+        html = (table or {}).get("pred_html") or ""
+        if html:
+            tables.append(_table_html_to_text(html))
+    if not tables:
+        for block in (data.get("parsing_res_list") or []):
+            if (block.get("block_label") or "").lower() == "table":
+                html = block.get("block_content") or ""
+                if html:
+                    tables.append(_table_html_to_text(html))
 
-def _extract_reference_number(data: dict[str, Any]) -> str | None:
-    text_blob = _build_text_from_ocr_lines(data)
-    lines = text_blob.splitlines()
-
-    for line in lines[:8]:
-        if any(token in line for token in ["पांक", "पत्रांक", "Ref", "No", "संख्या"]):
-            return line.strip()
-
-    return None
-
-
-def _build_summary_ready_payload(raw_data: dict[str, Any]) -> dict[str, Any]:
-    blocks = _build_summary_ready_blocks(raw_data)
-    block_text = _build_text_from_blocks(blocks)
-    ocr_text = _build_text_from_ocr_lines(raw_data)
-
-    summary_ready_text = block_text if len(block_text) >= 60 else ocr_text
-
-    metadata = {
-        "title": _detect_primary_title(blocks),
-        "date": _extract_primary_date(raw_data),
-        "reference_number": _extract_reference_number(raw_data),
-        "page_count": raw_data.get("page_count"),
-        "source_file": Path(raw_data.get("input_path", "")).name if raw_data.get("input_path") else None,
-    }
-
+    sections = ["\n".join(lines)]
+    if tables:
+        sections.append("STRUCTURED TABLES\n" + "\n\n".join(tables))
     return {
-        "summary_ready_metadata": metadata,
-        "summary_ready_blocks": blocks,
-        "summary_ready_text": summary_ready_text.strip(),
-        "summary_ready_text_chars": len(summary_ready_text.strip()),
+        "page_number": page_number,
+        "page_index": data.get("page_index"),
+        "text": "\n\n".join(section for section in sections if section).strip(),
+        "tables": tables,
+        "ocr_line_count": len(lines),
     }
 
 
-def _merge_final_output(raw_data: dict[str, Any]) -> dict[str, Any]:
-    payload = _build_summary_ready_payload(raw_data)
-    merged = {
-        **raw_data,
-        **payload,
-        "post_processed_at": _utc_now(),
-    }
-    return merged
+def _cleanup_local_artifacts(file_name: str, pdf_path: Path, output_path: Path) -> None:
+    """Delete the local PDF/JSON once Firebase holds the acknowledged OCR text.
+
+    Firebase is the source of truth once complete_document() succeeds, so the
+    local PDF, combined JSON, and raw per-page dumps are redundant and would
+    otherwise pile up across every run on both backends.
+    """
+    page_dir = RAW_DIR / pdf_path.stem
+    for target in (pdf_path, output_path):
+        try:
+            if target.is_file():
+                target.unlink()
+        except OSError:
+            LOGGER.warning("[AKTU OCR] Could not delete local file %s", target)
+    if page_dir.is_dir():
+        try:
+            shutil.rmtree(page_dir)
+        except OSError:
+            LOGGER.warning("[AKTU OCR] Could not delete raw page dir %s", page_dir)
+    try:
+        remove_from_manifest(file_name)
+    except OSError:
+        LOGGER.warning("[AKTU OCR] Could not update local manifest for %s", file_name)
+
+
+def _auto_summarize(doc_id: str, file_name: str) -> str:
+    """Summarize right after OCR so a doc is never left with an empty ai_summary.
+
+    Never let a Gemini failure revert or fail the extraction: OCR text is
+    already durably saved in Firebase by the time this runs. /summarize/{id}
+    and /summarize-batch remain available to retry/force-regenerate.
+    """
+    if not _env_bool("AKTU_AUTO_SUMMARIZE", True):
+        return "disabled"
+    try:
+        result = notice.summarize_one(doc_id)
+        status = result.get("status", "unknown")
+        LOGGER.info("[AKTU OCR] Auto-summary %s for %s: %s", status, file_name, doc_id)
+        return status
+    except Exception:
+        LOGGER.exception("[AKTU OCR] Auto-summary FAILED for %s", file_name)
+        return "failed"
+
+
+def _heartbeat_loop(doc_id: str, token: str, stop: threading.Event) -> None:
+    while not stop.wait(60):
+        try:
+            if not registry.heartbeat(doc_id, token):
+                LOGGER.warning("[AKTU OCR] Firebase claim lost for %s", doc_id)
+                return
+        except Exception:
+            LOGGER.warning("[AKTU OCR] Heartbeat failed for %s; will retry", doc_id)
 
 
 def extract_one_pdf_with_paddle(file_name: str) -> dict:
     _ensure_dirs()
+    if Path(file_name).name != file_name or not file_name.lower().endswith(".pdf"):
+        return {"message": "Invalid PDF filename", "processed_file": None}
 
     pdf_path = PDF_DIR / file_name
-    if not pdf_path.exists() or pdf_path.suffix.lower() != ".pdf":
+    if not pdf_path.is_file():
+        return {"message": f"PDF not found: {file_name}", "processed_file": None}
+
+    item = load_local_manifest().get(file_name)
+    if not item or not item.get("claim_token"):
         return {
-            "message": f"PDF not found: {file_name}",
-            "processed_file": None,
+            "message": "No active Firebase claim for this PDF. Run /download-pdfs first.",
+            "processed_file": {"source_file": file_name, "status": "skipped"},
         }
 
-    index_data = _load_index()
-    if _should_skip(pdf_path, index_data):
+    doc_id, token = item["document_id"], item["claim_token"]
+    if registry.is_completed(registry.get_document(doc_id)):
         return {
-            "message": "File already extracted and unchanged.",
-            "processed_file": index_data.get(pdf_path.name),
+            "message": "Already extracted in Firebase; cleanup on next download run.",
+            "processed_file": {"source_file": file_name, "status": "skipped"},
         }
-
-    _update_index(index_data, pdf_path, status="processing")
-    _save_index(index_data)
 
     try:
-        pipeline = _get_pipeline()
-
-        _clear_temp_output()
-
-        output = pipeline.predict(str(pdf_path))
-        for res in output:
-            res.save_to_json(save_path=str(TEMP_OUTPUT_DIR))
-
-        generated_json = _find_generated_json()
-        if generated_json is None or not generated_json.exists():
-            raise FileNotFoundError("PaddleOCR did not generate a JSON output file.")
-
-        raw_data = json.loads(generated_json.read_text(encoding="utf-8"))
-        final_data = _merge_final_output(raw_data)
-
-        out_json = _output_json_path(pdf_path)
-        out_json.write_text(
-            json.dumps(final_data, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-
-        extracted_text_chars = len(final_data.get("summary_ready_text", "").strip())
-        status = "success" if extracted_text_chars >= 20 else "no_text_extracted"
-        error = None if status == "success" else "Pipeline completed, but meaningful text was not found in the summary-ready output."
-
-        _update_index(
-            index_data=index_data,
-            pdf_path=pdf_path,
-            status=status,
-            error=error,
-            extracted_text_chars=extracted_text_chars,
-        )
-        _save_index(index_data)
-
+        registry.start_extraction(doc_id, token)
+    except registry.ClaimRejected as exc:
         return {
-            "message": f"Processed file: {file_name}",
-            "processed_file": {
-                "source_file": pdf_path.name,
-                "source_path": str(pdf_path),
-                "json_path": str(out_json),
-                "status": status,
-                "error": error,
-                "extracted_text_chars": extracted_text_chars,
-            },
+            "message": str(exc),
+            "processed_file": {"source_file": file_name, "status": "skipped"},
         }
+
+    output_path = JSON_DIR / f"{pdf_path.stem}.json"
+    _record_index(
+        file_name,
+        status="processing",
+        source_path=str(pdf_path),
+        json_path=str(output_path),
+        document_id=doc_id,
+        error=None,
+    )
+    stop = threading.Event()
+    worker = threading.Thread(
+        target=_heartbeat_loop,
+        args=(doc_id, token, stop),
+        daemon=True,
+    )
+    worker.start()
+    started = time.perf_counter()
+    LOGGER.info("[AKTU OCR] START %s (%d bytes)", file_name, pdf_path.stat().st_size)
+
+    try:
+        pages = []
+        # PPStructureV3 instance isn't guaranteed to be thread-safe.
+        # Serialize inference within this Python process.
+        with _PIPELINE_LOCK:
+            pipeline = _get_pipeline()
+            LOGGER.info("[AKTU OCR] Running inference: %s", file_name)
+            for page_no, page_result in enumerate(
+                pipeline.predict(str(pdf_path)), start=1
+            ):
+                raw = page_result.json
+                page = _normalise_page(raw, page_no)
+                pages.append(page)
+                LOGGER.info(
+                    "[AKTU OCR] Page %d: %d OCR lines, %d tables",
+                    page_no, page["ocr_line_count"], len(page["tables"]),
+                )
+                page_dir = RAW_DIR / pdf_path.stem
+                page_dir.mkdir(parents=True, exist_ok=True)
+                page_result.save_to_json(save_path=str(page_dir))
+
+        if not pages:
+            raise ValueError("PaddleOCR returned no pages")
+
+        text = "\n\n".join(
+            f"--- PAGE {page['page_number']} ---\n{page['text']}"
+            for page in pages if page["text"]
+        ).strip()
+        if len(text) < 20:
+            raise ValueError("No meaningful OCR text detected")
+
+        payload = {
+            "source_file": file_name,
+            "pdf_url": item["url"],
+            "page_count": len(pages),
+            "summary_ready_text": text,
+            "summary_ready_text_chars": len(text),
+            "pages": pages,
+            "post_processed_at": _now(),
+        }
+        _write_json_atomically(output_path, payload)
+        LOGGER.info("[AKTU OCR] Local JSON written: %s", output_path)
+
+        # No completed status unless Firebase actually acknowledged the text.
+        registry.complete_document(doc_id, token, text, len(pages))
+        LOGGER.info("[AKTU OCR] Firebase acknowledged %s", doc_id)
+
+        _cleanup_local_artifacts(file_name, pdf_path, output_path)
+        LOGGER.info("[AKTU OCR] Local PDF/JSON removed for %s (data now lives in Firebase)", file_name)
+
+        summary_status = _auto_summarize(doc_id, file_name)
+
+        record = {
+            "source_file": file_name,
+            "source_path": None,
+            "json_path": None,
+            "status": "success",
+            "error": None,
+            "extracted_text_chars": len(text),
+            "page_count": len(pages),
+            "firebase_document_id": doc_id,
+            "local_files_removed": True,
+            "cleaned_up_at": _now(),
+            "summary_status": summary_status,
+        }
+        _record_index(file_name, **record)
+        LOGGER.info(
+            "[AKTU OCR] SUCCESS %s: %d pages, %d chars (%.1fs)",
+            file_name, len(pages), len(text), time.perf_counter() - started,
+        )
+        return {"message": f"Extracted and synced: {file_name}", "processed_file": record}
 
     except Exception as exc:
-        _update_index(index_data, pdf_path, status="failed", error=str(exc))
-        _save_index(index_data)
-        return {
-            "message": f"Extraction failed for {file_name}",
-            "processed_file": {
-                "source_file": pdf_path.name,
-                "status": "failed",
-                "error": str(exc),
-            },
+        LOGGER.exception("[AKTU OCR] FAILED %s", file_name)
+        try:
+            registry.fail_document(doc_id, token, str(exc))
+        except Exception:
+            LOGGER.exception("[AKTU OCR] Could not mark Firebase failure for %s", doc_id)
+        record = {
+            "source_file": file_name,
+            "status": "failed",
+            "error": str(exc),
+            "firebase_document_id": doc_id,
         }
+        _record_index(file_name, **record)
+        return {"message": f"Extraction failed: {file_name}", "processed_file": record}
+
+    finally:
+        stop.set()
+        worker.join(timeout=5)
 
 
 def extract_all_pdfs_with_paddle() -> dict:
     _ensure_dirs()
+    started = time.perf_counter()
+    processed: list[dict] = []
+    skipped: list[dict] = []
+    pdfs = sorted(p for p in PDF_DIR.glob("*.pdf") if p.is_file())
+    LOGGER.info("[AKTU OCR] Batch started: %d local PDFs", len(pdfs))
 
-    pdf_files = sorted([p for p in PDF_DIR.glob("*.pdf") if p.is_file()])
-    if not pdf_files:
-        return {
-            "message": "No PDFs found in downloads/aktunews_pdfs.",
-            "processed_files": [],
-            "skipped_files": [],
-        }
+    for pdf in pdfs:
+        result = extract_one_pdf_with_paddle(pdf.name)
+        record = result.get("processed_file")
+        if record and record.get("status") in ("success", "failed"):
+            processed.append(record)
+        else:
+            skipped.append({"source_file": pdf.name, "reason": result.get("message", "skipped")})
 
-    index_data = _load_index()
-    processed_files = []
-    skipped_files = []
-
-    for pdf_path in pdf_files:
-        if _should_skip(pdf_path, index_data):
-            skipped_files.append(
-                {
-                    "source_file": pdf_path.name,
-                    "reason": "Already extracted and unchanged",
-                    "json_path": str(_output_json_path(pdf_path)),
-                }
-            )
-            continue
-
-        result = extract_one_pdf_with_paddle(pdf_path.name)
-        processed_files.append(result["processed_file"])
-
+    LOGGER.info(
+        "[AKTU OCR] Batch finished in %.1fs: %d processed, %d skipped",
+        time.perf_counter() - started, len(processed), len(skipped),
+    )
     return {
-        "message": f"Processed {len(processed_files)} PDFs. Skipped {len(skipped_files)} unchanged files.",
-        "processed_files": processed_files,
-        "skipped_files": skipped_files,
-        "total_found": len(pdf_files),
+        "message": f"Processed {len(processed)} PDFs; skipped {len(skipped)}.",
+        "processed_files": processed,
+        "skipped_files": skipped,
+        "total_found": len(pdfs),
     }
 
 
