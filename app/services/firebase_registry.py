@@ -39,6 +39,10 @@ if not COLLECTION or any(
 ):
     raise ValueError("Invalid FIREBASE_COLLECTION_PATH in .env")
 
+# Sibling of COLLECTION; tracks the newest notice date already seen so a
+# download run can stop at that boundary instead of scanning into old backlog.
+SYNC_STATE_PATH = COLLECTION.rsplit("/", 1)[0] + "/sync_state"
+
 
 class ClaimRejected(Exception):
     """Another worker owns a live claim, or the document is already completed."""
@@ -102,6 +106,15 @@ def is_completed(record: dict | None) -> bool:
         and isinstance(record.get("ocr"), dict)
         and (record["ocr"].get("text") or "").strip()
     )
+
+
+def get_latest_known_posted_on() -> str | None:
+    value = db.reference(f"{SYNC_STATE_PATH}/latest_posted_on", app=_firebase_app()).get()
+    return value if isinstance(value, str) and value else None
+
+
+def set_latest_known_posted_on(date_iso: str) -> None:
+    db.reference(f"{SYNC_STATE_PATH}/latest_posted_on", app=_firebase_app()).set(date_iso)
 
 
 def _write_with_owner(doc_id: str, token: str, transform):

@@ -130,9 +130,22 @@ def _download_top_aktu_pdfs() -> dict:
     quota = max(1, int(os.getenv("AKTU_DOWNLOAD_BATCH", "10")))
     downloaded, skipped, failed = [], [], []
 
+    # The site lists notices newest-first. Once we've recorded the posted_on
+    # date of the newest notice we've fully synced, nothing older than that
+    # needs to be looked at again -- stop there instead of walking the whole
+    # historical table to fill the quota with irrelevant backlog.
+    high_water = registry.get_latest_known_posted_on()
+    quota_hit = False
+    stopped_at_boundary = False
+
     # Batch counts NEW eligible PDFs, not first ten rows that might all be duplicates.
     for pdf in links:
         if len(downloaded) >= quota:
+            quota_hit = True
+            break
+        posted_on = pdf.get("posted_on")
+        if high_water and posted_on and posted_on < high_water:
+            stopped_at_boundary = True
             break
         doc_id, token, reason = registry.claim_document(pdf)
         if not token:
@@ -170,6 +183,14 @@ def _download_top_aktu_pdfs() -> dict:
             failed.append({"title": pdf["title"], "url": pdf["url"],
                            "error": str(exc)})
 
+    # Only trust this run as having fully drained everything newer than the
+    # old high-water mark if it wasn't cut short by the quota -- otherwise
+    # the next run must resume from the top to pick up the leftover items.
+    newest_posted_on = next((p["posted_on"] for p in links if p.get("posted_on")), None)
+    if not quota_hit and newest_posted_on and (not high_water or newest_posted_on > high_water):
+        registry.set_latest_known_posted_on(newest_posted_on)
+        high_water = newest_posted_on
+
     return {
         "message": f"Downloaded/recovered {len(downloaded)} PDFs; skipped {len(skipped)}; failed {len(failed)}.",
         "source_url": AKTU_SOURCE_URL,
@@ -179,6 +200,8 @@ def _download_top_aktu_pdfs() -> dict:
         "skipped_files": skipped,
         "failed_files": failed,
         "cleaned_local_pdfs": removed,
+        "latest_known_posted_on": high_water,
+        "stopped_at_known_boundary": stopped_at_boundary,
     }
 
 
