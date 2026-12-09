@@ -209,7 +209,7 @@ def heartbeat(doc_id: str, token: str) -> bool:
 
 
 def complete_document(doc_id: str, token: str, extracted_text: str,
-                      page_count: int) -> None:
+                      page_count: int, truncated: bool = False) -> None:
     if len(extracted_text.strip()) < 20:
         raise ValueError("OCR produced fewer than 20 meaningful characters")
     byte_count = len(extracted_text.encode("utf-8"))
@@ -232,6 +232,7 @@ def complete_document(doc_id: str, token: str, extracted_text: str,
                 "text": extracted_text, "page_count": page_count,
                 "char_count": len(extracted_text), "text_bytes": byte_count,
                 "engine": "PPStructureV3", "configured_language": "hi",
+                "truncated": truncated,
             },
         })
         rec.setdefault("derived", {})
@@ -254,6 +255,30 @@ def fail_document(doc_id: str, token: str, error: str) -> None:
     except ClaimRejected:
         # Do not overwrite the new owner's state.
         pass
+
+
+def reset_for_retry(doc_id: str) -> None:
+    """Admin recovery: force-clear a stuck claim/lease/completed-without-OCR
+    state so the document can be re-claimed immediately via claim_document(),
+    bypassing the lease-expiry/backoff gates that exist to protect against
+    *other concurrent workers* -- not against a human asking for a retry.
+
+    Refuses to touch a document that already has real OCR text, so this can
+    never discard a good extraction/summary.
+    """
+    def mutate(rec):
+        if not isinstance(rec, dict):
+            raise ClaimRejected("Document not found")
+        if is_completed(rec):
+            raise ClaimRejected("Document already has completed OCR text")
+        rec = dict(rec)
+        rec.update({
+            "status": "failed", "error": "manual_retry_reset",
+            "claim_token": None, "lease_until_ts": 0, "retry_after_ts": 0,
+            "updated_at": utc_now(),
+        })
+        return rec
+    _reference(doc_id).transaction(mutate)
 
 
 def save_derived_output(doc_id: str, child: str, data: dict) -> None:

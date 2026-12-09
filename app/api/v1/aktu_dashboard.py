@@ -28,8 +28,8 @@ from firebase_admin import auth, db
 
 from app.services import firebase_registry as registry
 from app.services import aktu_notice_service as notice
-from app.services.aktupdf_news_service import download_top_aktu_pdfs
-from app.services.paddle_extraction_service import extract_all_pdfs_with_paddle
+from app.services.aktupdf_news_service import download_top_aktu_pdfs, retry_stuck_document
+from app.services.paddle_extraction_service import extract_all_pdfs_with_paddle, extract_one_pdf_with_paddle
 
 
 router = APIRouter(
@@ -342,6 +342,49 @@ def get_single_notice(
         )
 
     return result
+
+
+# ---------------------------------------------------------
+# RETRY A STUCK DOCUMENT: re-download + re-extract + auto-summarize for one
+# notice whose OCR never completed (crashed extraction, a dead lease, or it
+# has already fallen below the download cycle's posted_on boundary so the
+# normal sync will never revisit it).
+# ---------------------------------------------------------
+
+@router.post("/notices/{document_id}/retry")
+def retry_notice_extraction(
+    document_id: str,
+    _user: dict = Depends(require_admin),
+):
+    """
+    Recover a notice stuck without completed OCR text.
+
+    Re-downloads the PDF from its stored URL (reusing a local copy if still
+    present and valid), force-claims it directly -- bypassing the lease and
+    posted_on-boundary gates meant for normal concurrent workers, not for a
+    manual retry -- and re-runs OCR extraction + auto-summarize.
+
+    No-ops if OCR has already completed for this document.
+    """
+    try:
+        redownload = retry_stuck_document(document_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Retry re-download failed: {exc}")
+
+    if redownload["status"] == "already_completed":
+        return {
+            "message": "Document already has completed OCR text; nothing to retry.",
+            "notice": notice.get_notice(document_id),
+        }
+
+    extraction_result = extract_one_pdf_with_paddle(redownload["filename"])
+    return {
+        "message": extraction_result.get("message"),
+        "extraction": extraction_result,
+        "notice": notice.get_notice(document_id),
+    }
 
 
 # ---------------------------------------------------------

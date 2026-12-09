@@ -37,6 +37,9 @@ type RawOcr = {
   text?: string;
   page_count?: number;
   char_count?: number;
+  // True when extraction stopped early (AKTU_OCR_MAX_EXTRACT_CHARS) on a very
+  // long document -- OCR'd pages/text are only the first part of the PDF.
+  truncated?: boolean;
 };
 
 type RawDerived = {
@@ -181,8 +184,12 @@ function NoticeCard({
 }) {
   const summary = doc.derived?.ai_summary;
   const heading = summary?.heading || doc.title || doc.filename || "Untitled notice";
+  const ocrIncomplete = doc.status !== "completed";
   const [regenerating, setRegenerating] = useState<SummaryProvider | null>(null);
   const [regenError, setRegenError] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState(false);
+  const [retryMessage, setRetryMessage] = useState<string | null>(null);
+  const [retryError, setRetryError] = useState<string | null>(null);
 
   const regenerate = useCallback(
     async (provider: SummaryProvider) => {
@@ -201,10 +208,33 @@ function NoticeCard({
     [doc.id, onUpdated],
   );
 
+  // Recovers a notice whose OCR never completed (crashed/killed mid-extraction,
+  // or it has already fallen below the scrape's date boundary so the normal
+  // sync cycle will never revisit it): re-downloads + re-extracts + summarizes
+  // this one document server-side, independent of that boundary.
+  const retryOcr = useCallback(async () => {
+    setRetrying(true);
+    setRetryError(null);
+    setRetryMessage(null);
+    try {
+      const result = await callBackend<{ message: string }>(`/aktu/dashboard/notices/${doc.id}/retry`, "POST");
+      setRetryMessage(result.message);
+      const fresh = await fetchOneDocument(doc.id);
+      if (fresh) onUpdated(fresh);
+    } catch (err) {
+      setRetryError(err instanceof Error ? err.message : "Failed to retry OCR extraction");
+    } finally {
+      setRetrying(false);
+    }
+  }, [doc.id, onUpdated]);
+
   return (
     <details className="rounded-[20px] border border-slate-200 bg-white shadow-sm">
       <summary className="cursor-pointer list-none px-5 py-4">
         <div className="flex flex-wrap items-center gap-2">
+          {ocrIncomplete && (
+            <Pill label={`OCR: ${doc.status ?? "unknown"}`} className="border-rose-200 bg-rose-50 text-rose-700" />
+          )}
           <SummaryStatusPill summary={summary} />
           {summary?.category && (
             <Pill label={summary.category} className="border-indigo-200 bg-indigo-50 text-indigo-700" />
@@ -221,7 +251,10 @@ function NoticeCard({
 
         <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
           <span className="font-semibold text-slate-700">📅 Posted {formatDate(doc.posted_on)}</span>
-          <span>{doc.ocr?.page_count ?? 0} page(s) · {(doc.ocr?.char_count ?? 0).toLocaleString()} chars</span>
+          <span>
+            {doc.ocr?.page_count ?? 0} page(s) · {(doc.ocr?.char_count ?? 0).toLocaleString()} chars
+            {doc.ocr?.truncated && " (partial — large PDF)"}
+          </span>
           {doc.pdf_url && (
             <a
               href={doc.pdf_url}
@@ -237,6 +270,25 @@ function NoticeCard({
       </summary>
 
       <div className="border-t border-slate-200 px-5 py-4">
+        {ocrIncomplete && (
+          <div className="mb-4 rounded-2xl border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">
+            <div className="font-semibold">OCR text was never completed for this notice (status: {doc.status ?? "unknown"}).</div>
+            <div className="mt-1 text-rose-700">
+              This can happen if extraction crashed mid-run, or if the notice is now older than the
+              scraper's sync boundary so the normal cycle won't pick it up again. Click retry to
+              re-download and re-run OCR for just this document.
+            </div>
+            <button
+              onClick={() => void retryOcr()}
+              disabled={retrying}
+              className="mt-2 rounded-lg border border-rose-300 bg-rose-100 px-3 py-1.5 text-xs font-semibold text-rose-800 transition hover:bg-rose-200 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {retrying ? "Retrying OCR extraction…" : "Retry OCR extraction"}
+            </button>
+            {retryMessage && <div className="mt-2 text-emerald-700">{retryMessage}</div>}
+            {retryError && <div className="mt-2 text-rose-700">{retryError}</div>}
+          </div>
+        )}
         {summary && (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="rounded-2xl bg-slate-50 p-3">
@@ -279,18 +331,20 @@ function NoticeCard({
 
         <div className="mt-4 flex flex-wrap items-center gap-2">
           <span className="text-xs font-semibold text-slate-500">
-            {summary?.status === "ready" ? "Replace summary with:" : "Generate summary with:"}
+            {ocrIncomplete
+              ? "Retry OCR above before summarizing:"
+              : summary?.status === "ready" ? "Replace summary with:" : "Generate summary with:"}
           </span>
           <button
             onClick={() => void regenerate("gemini")}
-            disabled={regenerating !== null}
+            disabled={regenerating !== null || ocrIncomplete}
             className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {regenerating === "gemini" ? "Summarizing…" : "Gemini"}
           </button>
           <button
             onClick={() => void regenerate("openai")}
-            disabled={regenerating !== null}
+            disabled={regenerating !== null || ocrIncomplete}
             className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {regenerating === "openai" ? "Summarizing…" : "OpenAI"}

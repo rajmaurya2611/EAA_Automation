@@ -113,6 +113,7 @@ def _sanitize_notice(rec: dict, doc_id: str, include_raw: bool = False) -> dict:
         "status": rec.get("status", "unknown"),
         "ocr_char_count": ocr.get("char_count", 0),
         "ocr_page_count": ocr.get("page_count", 0),
+        "ocr_truncated": bool(ocr.get("truncated")),
         SUMMARY_NODE: summary,
         "notice_board_status": notice_board.get("status", "pending"),
         "image_prompt_status": image_prompt.get("status", "pending"),
@@ -560,6 +561,11 @@ def summarize_one(doc_id: str, force: bool = False, provider: str | None = None)
     if not registry.is_completed(record):
         raise NoOCR("Document has no completed OCR text in Firebase")
     ocr_text = (record.get("ocr") or {}).get("text", "")
+    # Extraction itself may have stopped early on a very long document (see
+    # AKTU_OCR_MAX_EXTRACT_CHARS) -- that's a truncation the reader must be
+    # warned about even if the capped text then fits under every downstream
+    # limit and would otherwise look complete to _call_llm.
+    ocr_truncated = bool((record.get("ocr") or {}).get("truncated"))
     # Digest the full OCR text (pre-cap) so a change anywhere in the source
     # document always invalidates an existing summary, even if that change
     # falls past the word cap applied below.
@@ -606,10 +612,11 @@ def summarize_one(doc_id: str, force: bool = False, provider: str | None = None)
         summary_fields = llm_result.summary.model_dump(mode="json")
         if not summary_fields["heading"].strip() or not summary_fields["summary"].strip():
             raise ValueError("Model produced an empty heading or summary")
-        # truncated is true if either the global word cap dropped tail pages
-        # before this ever reached a provider, or the provider itself had to
-        # truncate/compress to fit its own context budget.
-        summary_fields["truncated"] = llm_result.truncated or word_capped
+        # truncated is true if OCR extraction itself stopped early on a long
+        # document, the global word cap dropped tail pages before this ever
+        # reached a provider, or the provider itself had to truncate/compress
+        # to fit its own context budget.
+        summary_fields["truncated"] = llm_result.truncated or word_capped or ocr_truncated
         summary_fields["source_text_chars"] = llm_result.source_chars
         summary_fields["used_chars"] = llm_result.used_chars
         summary_fields["provider"] = provider
@@ -623,7 +630,7 @@ def summarize_one(doc_id: str, force: bool = False, provider: str | None = None)
                 "status": "ready",
                 "source_text_sha256": digest,
                 "generated_at": now_iso(),
-                "model": model_used,
+                "model": llm_result.model,
                 "lease_until_ts": None,
                 "owner_token": None,
                 "error": None,

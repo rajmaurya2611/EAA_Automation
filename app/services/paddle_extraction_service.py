@@ -26,7 +26,15 @@ from typing import Any
 
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
+# Importing paddleocr first matters: paddleocr/paddlex's own internal import
+# of paddle (needed to even check paddle.device.*) sets up its native DLLs in
+# a way that doesn't collide with paddlex's later modelscope->torch import.
+# A bare top-level `import paddle` done *before* this line loads paddle's
+# native libraries in a different order and corrupts that later DLL
+# resolution, making torch fail with "WinError 127 ... shm.dll" even though
+# this app never touches torch directly.
 from paddleocr import PPStructureV3
+import paddle
 
 from app.services import aktu_notice_service as notice
 from app.services import firebase_registry as registry
@@ -93,44 +101,137 @@ def _env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in {"true", "1", "yes", "on"}
 
 
+def _best_available_device() -> str:
+    """Pick the best backend this exact PaddlePaddle install can actually run,
+    without touching the hardware (safe to call even with no GPU/NPU present).
+
+    gpu > npu > cpu. A GPU/NPU only counts if this wheel was compiled with
+    that backend AND the device is actually visible -- a GPU requires the
+    separate `paddlepaddle-gpu` package, so the common `paddlepaddle` (CPU
+    wheel) install always falls through to cpu here, correctly.
+    """
+    try:
+        if paddle.device.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0:
+            return "gpu"
+    except Exception:
+        pass
+    try:
+        if "npu" in paddle.device.get_all_custom_device_type():
+            return "npu"
+    except Exception:
+        pass
+    return "cpu"
+
+
+def _resolve_device() -> str:
+    """Resolve AKTU_OCR_DEVICE ("auto"/"cpu"/"gpu"/"gpu:0"/"npu") to a backend
+    this install can actually use, instead of handing an unusable value
+    straight to PPStructureV3 and crashing mid-run.
+
+    Missing CUDA/NPU runtime can fail at the native level rather than raising
+    a clean Python exception, so this must rule it out *before* construction
+    using paddle's own safe introspection calls, not a try/except around
+    PPStructureV3(...) itself.
+    """
+    requested = (os.getenv("AKTU_OCR_DEVICE", "cpu") or "cpu").strip().lower()
+    if requested in ("", "auto"):
+        resolved = _best_available_device()
+        LOGGER.info("[AKTU OCR] AKTU_OCR_DEVICE=auto -> using %s", resolved)
+        return resolved
+
+    backend = requested.split(":", 1)[0]
+    if backend == "cpu":
+        return requested
+
+    if backend == "gpu":
+        usable = False
+        try:
+            usable = paddle.device.is_compiled_with_cuda() and paddle.device.cuda.device_count() > 0
+        except Exception:
+            usable = False
+        if usable:
+            return requested
+        fallback = _best_available_device()
+        LOGGER.warning(
+            "[AKTU OCR] AKTU_OCR_DEVICE=%s requested but no usable GPU was found "
+            "(requires the paddlepaddle-gpu package plus a visible CUDA device). "
+            "Falling back to %s instead of crashing.", requested, fallback,
+        )
+        return fallback
+
+    if backend == "npu":
+        usable = False
+        try:
+            usable = "npu" in paddle.device.get_all_custom_device_type()
+        except Exception:
+            usable = False
+        if usable:
+            return requested
+        fallback = _best_available_device()
+        LOGGER.warning(
+            "[AKTU OCR] AKTU_OCR_DEVICE=%s requested but no NPU backend is "
+            "available on this install. Falling back to %s instead of crashing.",
+            requested, fallback,
+        )
+        return fallback
+
+    # Unrecognised backend (xpu/mlu/ipu/typo/etc.) -- not ours to validate,
+    # pass it through as-is rather than guessing.
+    return requested
+
+
+def _build_pipeline(device: str) -> PPStructureV3:
+    options = {
+        "lang": os.getenv("AKTU_OCR_LANGUAGE", "hi"),
+        "ocr_version": "PP-OCRv3",
+        "use_doc_orientation_classify": False,
+        "use_doc_unwarping": False,
+        "use_textline_orientation": False,
+        "use_seal_recognition": _env_bool("AKTU_OCR_SEAL_RECOGNITION", False),
+        "use_formula_recognition": _env_bool("AKTU_OCR_FORMULA_RECOGNITION", False),
+        "use_chart_recognition": _env_bool("AKTU_OCR_CHART_RECOGNITION", False),
+        # Preserve exam timetables in AKTU circulars.
+        "use_table_recognition": _env_bool("AKTU_OCR_TABLE_RECOGNITION", True),
+        "device": device,
+        "enable_hpi": False,
+    }
+    if device.split(":", 1)[0] == "cpu":
+        options["cpu_threads"] = max(1, int(os.getenv("AKTU_OCR_CPU_THREADS", "2")))
+        # On Windows, the Paddle CPU predictor can fail inside oneDNN/MKLDNN
+        # with an unhelpful RuntimeError during text detection. Disable the
+        # accelerated kernels by default. Explicitly pass to PPStructureV3
+        # (not only an env flag). GPU/NPU backends don't take this option.
+        options["enable_mkldnn"] = _env_bool("AKTU_OCR_ENABLE_MKLDNN", False)
+    LOGGER.info("[AKTU OCR] Initialising PPStructureV3 with %s", options)
+    return PPStructureV3(**options)
+
+
 def _get_pipeline() -> PPStructureV3:
     """Initialise lazily, once, with nonessential heavy models disabled."""
     global _PIPELINE
     with _PIPELINE_LOCK:
         if _PIPELINE is None:
             started = time.perf_counter()
-            LOGGER.info("[AKTU OCR] Initialising PPStructureV3...")
-            options = {
-                "lang": os.getenv("AKTU_OCR_LANGUAGE", "hi"),
-                "ocr_version": "PP-OCRv3",
-                "use_doc_orientation_classify": False,
-                "use_doc_unwarping": False,
-                "use_textline_orientation": False,
-                "use_seal_recognition": _env_bool("AKTU_OCR_SEAL_RECOGNITION", False),
-                "use_formula_recognition": _env_bool("AKTU_OCR_FORMULA_RECOGNITION", False),
-                "use_chart_recognition": _env_bool("AKTU_OCR_CHART_RECOGNITION", False),
-                # Preserve exam timetables in AKTU circulars.
-                "use_table_recognition": _env_bool("AKTU_OCR_TABLE_RECOGNITION", True),
-                "device": os.getenv("AKTU_OCR_DEVICE", "cpu"),
-                "cpu_threads": max(1, int(os.getenv("AKTU_OCR_CPU_THREADS", "2"))),
-                # On Windows, the Paddle CPU predictor can fail inside
-                # oneDNN/MKLDNN with an unhelpful RuntimeError during text
-                # detection. Disable the accelerated kernels by default.
-                # Explicitly pass to PPStructureV3 (not only an env flag).
-                "enable_mkldnn": _env_bool("AKTU_OCR_ENABLE_MKLDNN", False),
-                "enable_hpi": False,
-            }
+            device = _resolve_device()
             try:
-                _PIPELINE = PPStructureV3(**options)
+                _PIPELINE = _build_pipeline(device)
             except Exception:
-                LOGGER.exception("[AKTU OCR] Paddle model initialisation FAILED")
-                raise
+                if device.split(":", 1)[0] == "cpu":
+                    LOGGER.exception("[AKTU OCR] Paddle model initialisation FAILED")
+                    raise
+                LOGGER.exception(
+                    "[AKTU OCR] Paddle initialisation on device=%s failed; "
+                    "retrying on cpu instead of crashing", device,
+                )
+                device = "cpu"
+                try:
+                    _PIPELINE = _build_pipeline(device)
+                except Exception:
+                    LOGGER.exception("[AKTU OCR] Paddle model initialisation FAILED (cpu fallback)")
+                    raise
             LOGGER.info(
-                "[AKTU OCR] Paddle ready in %.1fs (device=%s, threads=%d, MKLDNN=%s)",
-                time.perf_counter() - started,
-                options["device"],
-                options["cpu_threads"],
-                options["enable_mkldnn"],
+                "[AKTU OCR] Paddle ready in %.1fs (device=%s)",
+                time.perf_counter() - started, device,
             )
         return _PIPELINE
 
@@ -292,8 +393,11 @@ def extract_one_pdf_with_paddle(file_name: str) -> dict:
     started = time.perf_counter()
     LOGGER.info("[AKTU OCR] START %s (%d bytes)", file_name, pdf_path.stat().st_size)
 
+    max_extract_chars = int(os.getenv("AKTU_OCR_MAX_EXTRACT_CHARS", "50000"))
     try:
         pages = []
+        extracted_chars = 0
+        stopped_early = False
         # PPStructureV3 instance isn't guaranteed to be thread-safe.
         # Serialize inference within this Python process.
         with _PIPELINE_LOCK:
@@ -305,13 +409,23 @@ def extract_one_pdf_with_paddle(file_name: str) -> dict:
                 raw = page_result.json
                 page = _normalise_page(raw, page_no)
                 pages.append(page)
+                extracted_chars += len(page["text"])
                 LOGGER.info(
-                    "[AKTU OCR] Page %d: %d OCR lines, %d tables",
-                    page_no, page["ocr_line_count"], len(page["tables"]),
+                    "[AKTU OCR] Page %d: %d OCR lines, %d tables (%d chars so far)",
+                    page_no, page["ocr_line_count"], len(page["tables"]), extracted_chars,
                 )
                 page_dir = RAW_DIR / pdf_path.stem
                 page_dir.mkdir(parents=True, exist_ok=True)
                 page_result.save_to_json(save_path=str(page_dir))
+                if max_extract_chars > 0 and extracted_chars >= max_extract_chars:
+                    stopped_early = True
+                    LOGGER.info(
+                        "[AKTU OCR] Stopping after page %d: reached "
+                        "AKTU_OCR_MAX_EXTRACT_CHARS=%d (document may have more "
+                        "pages; this is already enough text for a summary)",
+                        page_no, max_extract_chars,
+                    )
+                    break
 
         if not pages:
             raise ValueError("PaddleOCR returned no pages")
@@ -327,6 +441,7 @@ def extract_one_pdf_with_paddle(file_name: str) -> dict:
             "source_file": file_name,
             "pdf_url": item["url"],
             "page_count": len(pages),
+            "truncated": stopped_early,
             "summary_ready_text": text,
             "summary_ready_text_chars": len(text),
             "pages": pages,
@@ -336,7 +451,7 @@ def extract_one_pdf_with_paddle(file_name: str) -> dict:
         LOGGER.info("[AKTU OCR] Local JSON written: %s", output_path)
 
         # No completed status unless Firebase actually acknowledged the text.
-        registry.complete_document(doc_id, token, text, len(pages))
+        registry.complete_document(doc_id, token, text, len(pages), truncated=stopped_early)
         LOGGER.info("[AKTU OCR] Firebase acknowledged %s", doc_id)
 
         _cleanup_local_artifacts(file_name, pdf_path, output_path)
@@ -352,6 +467,7 @@ def extract_one_pdf_with_paddle(file_name: str) -> dict:
             "error": None,
             "extracted_text_chars": len(text),
             "page_count": len(pages),
+            "truncated": stopped_early,
             "firebase_document_id": doc_id,
             "local_files_removed": True,
             "cleaned_up_at": _now(),

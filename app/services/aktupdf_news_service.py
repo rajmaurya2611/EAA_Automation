@@ -209,3 +209,52 @@ def download_top_aktu_pdfs() -> dict:
     # Prevent two overlapping download runs in this Python process.
     with _DOWNLOAD_RUN_LOCK:
         return _download_top_aktu_pdfs()
+
+
+def retry_stuck_document(doc_id: str) -> dict:
+    """Admin recovery for a notice whose OCR never completed -- e.g. the
+    extraction worker crashed/was killed mid-run, it's stuck behind a dead
+    lease, or it has already fallen below the normal download cycle's
+    posted_on high-water mark so that cycle will never look at it again.
+
+    Re-downloads from the record's own pdf_url (reusing a valid local copy if
+    one is still on disk) and re-claims it directly via claim_document(),
+    independent of the website scrape/boundary. Refreshes the local manifest
+    claim_token so a subsequent extract_one_pdf_with_paddle() call succeeds
+    even if a stale token from a previous failed attempt was left behind.
+
+    No-ops if OCR has already completed for this document.
+    """
+    record = registry.get_document(doc_id)
+    if not record:
+        raise ValueError("Document not found in Firebase")
+    if registry.is_completed(record):
+        return {"status": "already_completed", "document_id": doc_id}
+
+    pdf_url, filename = record.get("pdf_url"), record.get("filename")
+    if not pdf_url or not filename:
+        raise ValueError("Document record is missing pdf_url/filename; cannot retry")
+
+    registry.reset_for_retry(doc_id)
+
+    pdf = {"url": pdf_url, "filename": filename,
+           "title": record.get("title"), "posted_on": record.get("posted_on")}
+    claimed_id, token, reason = registry.claim_document(pdf)
+    if not token:
+        raise RuntimeError(f"Could not reclaim document for retry: {reason}")
+
+    PDF_DIR.mkdir(parents=True, exist_ok=True)
+    pdf_path = PDF_DIR / filename
+    try:
+        size = (
+            pdf_path.stat().st_size if pdf_path.is_file() and validate_pdf(pdf_path)
+            else download_file(pdf_url, pdf_path)
+        )
+        registry.mark_downloaded(claimed_id, token, size)
+        _save_claim(filename, {"url": pdf_url, "document_id": claimed_id,
+                               "claim_token": token, "legacy": False})
+    except Exception as exc:
+        registry.fail_document(claimed_id, token, str(exc))
+        raise
+
+    return {"status": "redownloaded", "document_id": claimed_id, "filename": filename}
