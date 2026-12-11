@@ -1,0 +1,47 @@
+Title: Running a 1B-Parameter Model on a 4GB Tablet — How We Summarize Documents from 1,000 to 50,000 Words with PocketAI Server
+
+---
+
+At Engineers at AKTU (engineersataktu.in), one of the features we're proudest of is quiet and unglamorous: the moment an official notice gets published, we automatically generate a short, readable English summary of it — heading, key points, important dates, all of it — so students don't have to parse a dense scanned PDF just to find out what changed. The interesting part isn't the feature itself. It's what it actually runs on.
+
+## No cloud API in the loop
+
+We don't call out to a big hosted LLM provider for this. The model lives on an old Android tablet — 4GB of RAM, the kind you'd get handed by a government department, not buy for a server rack — running PocketAI Server. PocketAI turns that tablet into a private, OpenAI-compatible endpoint that our backend talks to over the network, exactly the way it would talk to any cloud provider, except there's no API bill at the end of the month, no rate-limit emails, and no dependency on a vendor's free tier staying free (or staying up — we learned the hard way that "free" and "reliable" rarely come as a pair).
+
+The tradeoff is real, though, and it's worth being honest about it. To run comfortably on 4GB of RAM, we're using a 1-billion-parameter instruction-tuned model — small enough to stay responsive on that hardware, but with a genuinely tiny context window: somewhere around 2,000 tokens, input and output combined. That's roughly a page and a half of text, total, for everything the model reads and everything it writes back.
+
+## The range we actually have to handle
+
+Here's the part that makes this a real engineering problem rather than a one-off trick: the documents we summarize aren't a uniform size. On any given day we might be handed something as short as 1,000 words, and on another day something pushing past 50,000 words — a 50x spread between the easy case and the hard case. A model with a ~2,000-token window can often swallow the short ones in a single call without any special handling. The long ones are a completely different story, and if you design only for the common case, the long ones are exactly where things silently break — the request gets rejected, or worse, it gets quietly truncated and the summary confidently describes only the first fifth of the document as if that were the whole thing.
+
+Stripped of anything specific to us, the problem looks like this: imagine being asked to summarize a 50,000-word news feature, but you're only allowed to read about 1,500 words at a time before you have to say something and move on to the next batch. Read it start to finish like that and you'll nail the opening and completely lose the ending. That's the failure mode a naive "just send the whole document to the model" approach runs into the moment a document is more than a few pages long.
+
+## A small map-reduce pipeline, done entirely with the model itself
+
+What worked for us didn't need any new infrastructure — no vector database, no separate summarization service, nothing beyond the same small model, called a few more times and in a more deliberate order:
+
+1. **Chunk.** Split the document into pieces sized to what the model can actually hold per call, cut along natural boundaries — paragraphs, pages — rather than mid-sentence. A section that's bigger than one chunk on its own still gets sliced rather than dropped; nothing is skipped just because it's inconveniently large.
+
+2. **Map.** Ask the model to pull out just the facts from each chunk — dates, numbers, names, decisions, deadlines — as compact notes rather than prose. This step is pure compression, not summarizing judgment yet, so nothing load-bearing gets lost here even though the chunk is being read in isolation, without the rest of the document for context.
+
+3. **Reduce, in rounds.** Feed all those chunk-notes back in together. For a 1,000-word document, this step barely matters — one or two chunks' worth of notes usually fits the window on the first try. For a 50,000-word document, it very much matters: the combined notes often still don't fit in one call, so the same extraction pass runs again over the combined notes, compressing a little further each round. That repeats for a small, fixed number of rounds — enough to handle a genuinely huge document, capped so a pathological one can't spiral into an unbounded number of model calls. Only after those rounds are exhausted does a hard length cut kick in, as a last resort rather than a first move.
+
+4. **Final pass.** One last call turns the fully condensed notes into the actual summary in the shape we want — heading, short abstract, key points, nothing else.
+
+The nice property here is that the pipeline scales itself: a short document takes the fast path with one or two calls, and a long one automatically takes more rounds, without us having to special-case "short document" versus "long document" anywhere in the logic. The chunking and reduction either converge in one pass or they don't, and the code doesn't need to know in advance which kind of document it was handed.
+
+## A tokenizer lesson that cost us a bug
+
+One thing worth sharing generically, because it bit us once: not all text tokenizes the same way. Content written in a different script, or just denser writing, can eat noticeably more tokens per character than plain English — a flat "characters per token" assumption will quietly overflow the budget you thought you had, especially right at the edge of a chunk boundary. We now size each chunk based on roughly what kind of text it actually is, rather than applying one constant to everything regardless of language or density.
+
+## One at a time, on purpose
+
+A smaller but equally important lesson: a 4GB tablet running one small model is not a cluster. Sending it several summarization calls at once doesn't make anything faster — it just queues requests up behind each other until something times out and the whole batch looks like it failed. Every call our backend makes to PocketAI Server happens one at a time, in order, with retries and backoff if the device is momentarily busy with something else. It's slower than firing requests in parallel would be, but it never falls over, and for a feature that runs quietly in the background all day, "never falls over" beats "fast" every time.
+
+## The payoff
+
+The result is a feature that used to depend on a third-party API now running entirely on hardware we already had sitting in a drawer, with no ongoing cost and no external rate limit to design around. The one-time cost was building the chunking pipeline described above; everything after that — every notice, short or long, 1,000 words or 50,000 — is free, runs locally, and doesn't leave our infrastructure.
+
+If you want to see it running for real, not a demo: check out the live notices on engineersataktu.in — https://www.engineersataktu.in/notification. Every summary on that page, whatever its length, was generated exactly this way, on a tablet, with a model small enough to fit on your phone.
+
+If you're building something similar, the lesson we'd pass on isn't "use a bigger model." It's that a small model can do real, production-grade work across a wide range of document sizes if you respect its limits instead of fighting them — and that the chunking problem is solvable with the model you already have, not extra infrastructure.

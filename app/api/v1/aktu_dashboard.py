@@ -345,6 +345,27 @@ def get_single_notice(
 
 
 # ---------------------------------------------------------
+# DELETE A SINGLE NOTICE
+# ---------------------------------------------------------
+
+@router.delete("/notices/{document_id}")
+def delete_single_notice(
+    document_id: str,
+    _user: dict = Depends(require_admin),
+):
+    """Permanently remove a notice -- OCR text, summary, everything -- from Firebase."""
+    try:
+        deleted = notice.delete_notice(document_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    return {"id": document_id, "deleted": True}
+
+
+# ---------------------------------------------------------
 # RETRY A STUCK DOCUMENT: re-download + re-extract + auto-summarize for one
 # notice whose OCR never completed (crashed extraction, a dead lease, or it
 # has already fallen below the download cycle's posted_on boundary so the
@@ -475,6 +496,35 @@ def summarize_with_openai(
 ):
     """Regenerate this notice's summary with the OpenAI-compatible endpoint, replacing any existing one."""
     return _summarize_with_provider(document_id, notice.PROVIDER_OPENAI)
+
+
+# ---------------------------------------------------------
+# SUMMARIZE ALL FAILED NOTICES (sequential, backend-managed -- never fires
+# concurrent calls at the OpenAI-compatible endpoint, which the dashboard
+# can't rely on to handle parallel load).
+# ---------------------------------------------------------
+
+def _summarize_all_failed_with_provider(provider: str) -> dict:
+    try:
+        return notice.summarize_all_failed(provider=provider)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+@router.post("/summarize-failed/gemini")
+def summarize_all_failed_gemini(
+    _user: dict = Depends(require_admin),
+):
+    """Retry every notice whose summary last failed, one at a time, with Gemini."""
+    return _summarize_all_failed_with_provider(notice.PROVIDER_GEMINI)
+
+
+@router.post("/summarize-failed/openai")
+def summarize_all_failed_openai(
+    _user: dict = Depends(require_admin),
+):
+    """Retry every notice whose summary last failed, one at a time, with the OpenAI-compatible endpoint."""
+    return _summarize_all_failed_with_provider(notice.PROVIDER_OPENAI)
 
 
 # ---------------------------------------------------------

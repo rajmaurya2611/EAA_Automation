@@ -99,6 +99,15 @@ def get_document(doc_id: str) -> dict | None:
     return result if isinstance(result, dict) else None
 
 
+def delete_document(doc_id: str) -> bool:
+    """Removes a document node entirely. Returns False if it didn't exist."""
+    ref = _reference(doc_id)
+    if ref.get() is None:
+        return False
+    ref.delete()
+    return True
+
+
 def is_completed(record: dict | None) -> bool:
     return bool(
         isinstance(record, dict)

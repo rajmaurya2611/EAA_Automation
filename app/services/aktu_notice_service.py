@@ -22,7 +22,7 @@ from firebase_admin import db
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.services import firebase_registry as registry
 
@@ -52,6 +52,20 @@ class NoticeSummary(BaseModel):
         default_factory=list, description="Dates with their exact meaning; empty if absent"
     )
     key_points: list[str] = Field(default_factory=list, description="2-6 factual English highlights")
+
+    @field_validator(
+        "heading", "subheading", "summary", "category", "audience", "action_required", mode="before",
+    )
+    @classmethod
+    def _join_list_fields(cls, value: Any) -> Any:
+        """Some OpenAI-compatible models ignore the "(string)" schema hint and
+        emit a JSON array instead (e.g. multiple addressees for `audience`),
+        since that path has no structured response_schema like the Gemini
+        one does. Join those into one string instead of failing validation.
+        """
+        if isinstance(value, list):
+            return "; ".join(str(item).strip() for item in value if str(item).strip())
+        return value
 
 
 class _LlmResult(NamedTuple):
@@ -147,10 +161,66 @@ def list_notices(limit: int = 30, cursor: str | None = None) -> dict:
     }
 
 
+def list_failed_notice_ids() -> list[str]:
+    """IDs of every notice whose most recent summary attempt failed.
+
+    Reads the whole collection in one shot (same as the dashboard's own
+    direct Firebase read) rather than paging through list_notices, since
+    this only needs IDs + summary status, not the full sanitized payload.
+    """
+    rows = _list_ref().get() or {}
+    if not isinstance(rows, dict):
+        return []
+    failed_ids = []
+    for doc_id, rec in rows.items():
+        if not isinstance(rec, dict):
+            continue
+        summary = (rec.get("derived") or {}).get(SUMMARY_NODE)
+        if isinstance(summary, dict) and summary.get("status") == "failed":
+            failed_ids.append(doc_id)
+    return failed_ids
+
+
+def summarize_all_failed(provider: str | None = None) -> dict:
+    """Retries every currently-failed notice, strictly one at a time.
+
+    Deliberately sequential rather than concurrent: the OpenAI-compatible
+    endpoint (Pocket AI Server) commonly fronts a single small model
+    instance that chokes if several summarize calls hit it at once, so each
+    document's call only starts after the previous one has finished (summarize_one
+    already retries/backs off internally per document). One failure never
+    stops the rest -- it's recorded and the loop moves on.
+    """
+    provider = _resolve_provider(provider)
+    doc_ids = list_failed_notice_ids()
+    results: list[dict] = []
+    for doc_id in doc_ids:
+        try:
+            results.append(summarize_one(doc_id, force=True, provider=provider))
+        except Exception as exc:
+            results.append({"id": doc_id, "status": "failed", "error": str(exc)[:500]})
+    succeeded = sum(1 for r in results if r.get("status") == "ready")
+    return {
+        "provider": provider,
+        "attempted": len(results),
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "results": results,
+    }
+
+
 def get_notice(doc_id: str, include_raw: bool = False) -> dict | None:
     _summary_ref(doc_id)  # validate
     record = registry.get_document(doc_id)
     return _sanitize_notice(record, doc_id, include_raw) if record else None
+
+
+def delete_notice(doc_id: str) -> bool:
+    """Permanently removes a notice -- OCR text, summary, everything under
+    it -- from Firebase. Returns False if it didn't exist.
+    """
+    _summary_ref(doc_id)  # validate
+    return registry.delete_document(doc_id)
 
 
 def _text_digest(text: str) -> str:

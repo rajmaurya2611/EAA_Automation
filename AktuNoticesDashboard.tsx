@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Pagination } from "antd";
 import { onAuthStateChanged, type User } from "firebase/auth";
 import { auth } from "../firebaseConfig";
 
@@ -10,6 +11,10 @@ const API_BASE_URL = import.meta.env.VITE_AKTU_API_BASE_URL as string;
 
 // Matches firebase_registry.py's FIREBASE_COLLECTION_PATH default.
 const AKTU_NODE_PATH = "version12/AKTU/circulars/documents";
+
+// Docs are always sorted most-recent-first (see sortByMostRecent), so page 1
+// is always the newest batch.
+const PAGE_SIZE = 10;
 
 type AiSummaryStatus = "processing" | "ready" | "failed";
 type SummaryProvider = "gemini" | "openai";
@@ -117,7 +122,7 @@ async function fetchOneDocument(id: string): Promise<AktuDocument | null> {
 
 // Backend calls (download/extract/summarize) are admin-gated FastAPI routes,
 // separate from the direct Firebase REST reads above.
-async function callBackend<T>(path: string, method: "GET" | "POST" = "POST"): Promise<T> {
+async function callBackend<T>(path: string, method: "GET" | "POST" | "DELETE" = "POST"): Promise<T> {
   if (!API_BASE_URL) {
     throw new Error("Missing VITE_AKTU_API_BASE_URL in .env");
   }
@@ -178,9 +183,11 @@ function SummaryStatusPill({ summary }: { summary?: AiSummary }) {
 function NoticeCard({
   doc,
   onUpdated,
+  onDeleted,
 }: {
   doc: AktuDocument;
   onUpdated: (doc: AktuDocument) => void;
+  onDeleted: (id: string) => void;
 }) {
   const summary = doc.derived?.ai_summary;
   const heading = summary?.heading || doc.title || doc.filename || "Untitled notice";
@@ -190,6 +197,21 @@ function NoticeCard({
   const [retrying, setRetrying] = useState(false);
   const [retryMessage, setRetryMessage] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const deleteNotice = useCallback(async () => {
+    if (!window.confirm(`Permanently delete "${heading}"? This cannot be undone.`)) return;
+    setDeleting(true);
+    setDeleteError(null);
+    try {
+      await callBackend(`/aktu/dashboard/notices/${doc.id}`, "DELETE");
+      onDeleted(doc.id);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : "Failed to delete notice");
+      setDeleting(false);
+    }
+  }, [doc.id, heading, onDeleted]);
 
   const regenerate = useCallback(
     async (provider: SummaryProvider) => {
@@ -382,10 +404,30 @@ function NoticeCard({
             </pre>
           </details>
         )}
+
+        <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
+          <button
+            onClick={() => void deleteNotice()}
+            disabled={deleting}
+            className="rounded-lg border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-50 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {deleting ? "Deleting…" : "Delete notice"}
+          </button>
+          {deleteError && <div className="text-xs text-rose-700">{deleteError}</div>}
+        </div>
       </div>
     </details>
   );
 }
+
+type StatusFilter = "all" | "failed" | "ready" | "processing";
+
+const STATUS_FILTER_LABELS: Record<StatusFilter, string> = {
+  all: "All",
+  failed: "Failed",
+  ready: "Completed",
+  processing: "Processing",
+};
 
 export default function AktuNoticesDashboard() {
   const [authUser, setAuthUser] = useState<User | null>(auth.currentUser);
@@ -393,10 +435,20 @@ export default function AktuNoticesDashboard() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [lastFetchedAt, setLastFetchedAt] = useState<number | null>(null);
+  const [page, setPage] = useState(1);
+  const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
 
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
+
+  // Summarize-all-failed runs as a single backend call that retries every
+  // failed notice strictly one at a time (see summarize_all_failed in
+  // aktu_notice_service.py) -- the frontend never fires these concurrently
+  // itself, since Pocket AI Server can't reliably handle parallel load.
+  const [bulkRunning, setBulkRunning] = useState<SummaryProvider | null>(null);
+  const [bulkResult, setBulkResult] = useState<string | null>(null);
+  const [bulkError, setBulkError] = useState<string | null>(null);
 
   useEffect(() => onAuthStateChanged(auth, setAuthUser), []);
 
@@ -407,6 +459,7 @@ export default function AktuNoticesDashboard() {
       const all = await fetchAllDocuments();
       setDocs(sortByMostRecent(all));
       setLastFetchedAt(Date.now());
+      setPage(1);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load documents");
     } finally {
@@ -440,6 +493,63 @@ export default function AktuNoticesDashboard() {
     setDocs((prev) => sortByMostRecent(prev.map((d) => (d.id === updated.id ? updated : d))));
   }, []);
 
+  const handleDocDeleted = useCallback((id: string) => {
+    setDocs((prev) => prev.filter((d) => d.id !== id));
+  }, []);
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<StatusFilter, number> = { all: docs.length, failed: 0, ready: 0, processing: 0 };
+    for (const doc of docs) {
+      const status = doc.derived?.ai_summary?.status;
+      if (status === "failed" || status === "ready" || status === "processing") counts[status]++;
+    }
+    return counts;
+  }, [docs]);
+
+  const filteredDocs = useMemo(
+    () => (statusFilter === "all" ? docs : docs.filter((doc) => doc.derived?.ai_summary?.status === statusFilter)),
+    [docs, statusFilter],
+  );
+
+  // Changing the filter changes what "page 1" means, so land back on it.
+  useEffect(() => {
+    setPage(1);
+  }, [statusFilter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredDocs.length / PAGE_SIZE));
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+  const pageDocs = useMemo(
+    () => filteredDocs.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE),
+    [filteredDocs, page],
+  );
+
+  const summarizeAllFailed = useCallback(
+    async (provider: SummaryProvider) => {
+      setBulkRunning(provider);
+      setBulkError(null);
+      setBulkResult(null);
+      try {
+        const result = await callBackend<{ attempted: number; succeeded: number; failed: number }>(
+          `/aktu/dashboard/summarize-failed/${provider}`,
+          "POST",
+        );
+        setBulkResult(
+          result.attempted === 0
+            ? "No failed notices to retry."
+            : `Retried ${result.attempted} failed notice(s) one by one: ${result.succeeded} succeeded, ${result.failed} still failed.`,
+        );
+        await loadAll();
+      } catch (err) {
+        setBulkError(err instanceof Error ? err.message : "Failed to summarize all failed notices");
+      } finally {
+        setBulkRunning(null);
+      }
+    },
+    [loadAll],
+  );
+
   return (
     <div className="min-h-screen bg-[radial-gradient(circle_at_top_left,_rgba(59,130,246,0.08),_transparent_28%),linear-gradient(to_bottom,_#f8fafc,_#eef2ff)] px-4 py-8 sm:px-6 lg:px-8">
       <div className="mx-auto max-w-5xl">
@@ -447,7 +557,11 @@ export default function AktuNoticesDashboard() {
           <div>
             <h1 className="text-2xl font-bold text-slate-900">AKTU Notices</h1>
             <p className="mt-1 text-sm text-slate-500">
-              {docs.length} notice{docs.length === 1 ? "" : "s"} · most recent first
+              {statusFilter === "all"
+                ? `${docs.length} notice${docs.length === 1 ? "" : "s"}`
+                : `${filteredDocs.length} of ${docs.length} notice${docs.length === 1 ? "" : "s"}`}
+              {" "}· most recent first
+              {filteredDocs.length > 0 && ` · page ${page} of ${totalPages}`}
               {lastFetchedAt && ` · refreshed ${formatDate(new Date(lastFetchedAt).toISOString())}`}
               {!authUser && " · signed out (ok only if Firebase rules allow public read on this path)"}
             </p>
@@ -486,15 +600,76 @@ export default function AktuNoticesDashboard() {
           </div>
         )}
 
-        <div className="flex flex-col gap-3">
-          {docs.map((doc) => (
-            <NoticeCard key={doc.id} doc={doc} onUpdated={handleDocUpdated} />
+        <div className="mb-4 flex flex-wrap items-center gap-2">
+          {(Object.keys(STATUS_FILTER_LABELS) as StatusFilter[]).map((key) => (
+            <button
+              key={key}
+              onClick={() => setStatusFilter(key)}
+              className={`rounded-full border px-3.5 py-1.5 text-xs font-semibold transition ${
+                statusFilter === key
+                  ? "border-indigo-600 bg-indigo-600 text-white"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              {STATUS_FILTER_LABELS[key]} ({statusCounts[key]})
+            </button>
           ))}
         </div>
 
-        {!docs.length && !loading && !error && (
+        {statusFilter === "failed" && statusCounts.failed > 0 && (
+          <div className="mb-4 rounded-2xl border border-rose-200 bg-rose-50 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold text-rose-800">
+                Summarize all {statusCounts.failed} failed notice{statusCounts.failed === 1 ? "" : "s"} one by one:
+              </span>
+              <button
+                onClick={() => void summarizeAllFailed("gemini")}
+                disabled={bulkRunning !== null}
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {bulkRunning === "gemini" ? "Summarizing all…" : "Gemini"}
+              </button>
+              <button
+                onClick={() => void summarizeAllFailed("openai")}
+                disabled={bulkRunning !== null}
+                className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {bulkRunning === "openai" ? "Summarizing all…" : "OpenAI"}
+              </button>
+            </div>
+            {bulkRunning && (
+              <div className="mt-2 text-xs text-rose-700">
+                Running sequentially on the backend, one notice at a time — this can take a while for many failures.
+              </div>
+            )}
+            {bulkResult && <div className="mt-2 text-xs text-emerald-700">{bulkResult}</div>}
+            {bulkError && <div className="mt-2 text-xs text-rose-700">{bulkError}</div>}
+          </div>
+        )}
+
+        <div className="flex flex-col gap-3">
+          {pageDocs.map((doc) => (
+            <NoticeCard key={doc.id} doc={doc} onUpdated={handleDocUpdated} onDeleted={handleDocDeleted} />
+          ))}
+        </div>
+
+        {!filteredDocs.length && !loading && !error && (
           <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-500">
-            No notices found in Firebase yet.
+            {docs.length === 0
+              ? "No notices found in Firebase yet."
+              : `No ${STATUS_FILTER_LABELS[statusFilter].toLowerCase()} notices.`}
+          </div>
+        )}
+
+        {filteredDocs.length > PAGE_SIZE && (
+          <div className="mt-6 flex justify-center">
+            <Pagination
+              current={page}
+              pageSize={PAGE_SIZE}
+              total={filteredDocs.length}
+              onChange={(nextPage) => setPage(nextPage)}
+              showSizeChanger={false}
+            />
           </div>
         )}
       </div>
